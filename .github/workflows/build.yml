@@ -1,0 +1,163 @@
+name: Build the Thunderbird add-on
+
+# Builds the Thunderbird add-on of suitenumerique/meet for this deployment
+# and publishes it as a release of this repository:
+#
+# - "staging": each time Meet's main moves, the unreleased add-on, always
+#   under the same pre-release, "unreleased";
+# - "production": each time Meet is released, under a release of that name.
+#
+# suitenumerique/meet sends the events, see its
+# meet-thunderbird-addon-builds.yml workflow.
+on:
+  repository_dispatch:
+    types:
+      - meet-main
+      - meet-release
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: What to build for
+        type: choice
+        options:
+          - staging
+          - production
+        required: true
+      ref:
+        description: A commit of Meet's main (staging) or a release tag (production)
+        required: true
+
+permissions: {}
+
+# One build at a time for each channel: two would race for the same release.
+concurrency:
+  group: build-${{ github.event.action || inputs.channel }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    # Each environment holds the settings of its deployment, see the README.
+    environment: ${{ (github.event.action == 'meet-release' || inputs.channel == 'production') && 'production' || 'staging' }}
+    permissions:
+      contents: write # to publish the release
+    env:
+      CHANNEL: ${{ (github.event.action == 'meet-release' || inputs.channel == 'production') && 'production' || 'staging' }}
+      MEET_REPOSITORY: suitenumerique/meet
+      MEET_REF: ${{ github.event.client_payload.ref || inputs.ref }}
+      THUNDERBIRD_BASE_URL: ${{ vars.THUNDERBIRD_BASE_URL }}
+      THUNDERBIRD_APP_NAME: ${{ vars.THUNDERBIRD_APP_NAME }}
+      THUNDERBIRD_ADDON_ID: ${{ vars.THUNDERBIRD_ADDON_ID }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Plan the build
+        id: plan
+        run: |
+          set -euo pipefail
+          for setting in THUNDERBIRD_BASE_URL THUNDERBIRD_APP_NAME THUNDERBIRD_ADDON_ID; do
+            if [ -z "${!setting}" ]; then
+              echo "::error::The variable ${setting} is not set in the ${CHANNEL} environment"
+              exit 1
+            fi
+          done
+          # What comes from outside names a commit or a tag and nothing else.
+          if [ "${CHANNEL}" = production ]; then
+            if ! [[ "${MEET_REF}" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+              echo "::error::Not a release tag: ${MEET_REF}"
+              exit 1
+            fi
+            version="${MEET_REF#v}"
+            release="${MEET_REF}"
+            # The address GitHub keeps for the newest release that is not a
+            # pre-release.
+            update_url="https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/updates.json"
+          else
+            if ! [[ "${MEET_REF}" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::Not a commit: ${MEET_REF}"
+              exit 1
+            fi
+            # Above the latest release, and above the previous build of main.
+            latest="$(gh api "repos/${MEET_REPOSITORY}/releases/latest" --jq .tag_name)"
+            if ! [[ "${latest}" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+              echo "::error::Unexpected latest release of ${MEET_REPOSITORY}: ${latest}"
+              exit 1
+            fi
+            version="${latest#v}.${GITHUB_RUN_NUMBER}"
+            release="unreleased"
+            update_url="https://github.com/${GITHUB_REPOSITORY}/releases/download/unreleased/updates.json"
+          fi
+          {
+            echo "version=${version}"
+            echo "release=${release}"
+            echo "update_url=${update_url}"
+            echo "file=meet-thunderbird-${CHANNEL}-${version}.xpi"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Checkout Meet
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          repository: ${{ env.MEET_REPOSITORY }}
+          ref: ${{ env.MEET_REF }}
+          path: meet
+          persist-credentials: false
+
+      - name: Install Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: "22.23.4"
+
+      - name: Build and package the add-on
+        working-directory: meet/src/addons/thunderbird
+        env:
+          THUNDERBIRD_VERSION: ${{ steps.plan.outputs.version }}
+          THUNDERBIRD_UPDATE_URL: ${{ steps.plan.outputs.update_url }}
+        run: |
+          set -euo pipefail
+          npm ci --ignore-scripts
+          npm run package
+
+      - name: Write the update manifest
+        env:
+          VERSION: ${{ steps.plan.outputs.version }}
+          RELEASE: ${{ steps.plan.outputs.release }}
+          FILE: ${{ steps.plan.outputs.file }}
+        run: |
+          set -euo pipefail
+          mkdir out
+          built=(meet/src/addons/thunderbird/dist/xpi/*.xpi)
+          if [ "${#built[@]}" -ne 1 ]; then
+            echo "::error::Expected one .xpi, found ${#built[@]}"
+            exit 1
+          fi
+          cp "${built[0]}" "out/${FILE}"
+          hash="$(sha256sum "out/${FILE}" | cut -d ' ' -f 1)"
+          # Thunderbird installs what this file lists: the hash makes it
+          # refuse any other file than the one built here.
+          jq -n \
+            --arg id "${THUNDERBIRD_ADDON_ID}" \
+            --arg version "${VERSION}" \
+            --arg link "https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE}/${FILE}" \
+            --arg hash "sha256:${hash}" \
+            '{addons: {($id): {updates: [{version: $version, update_link: $link, update_hash: $hash}]}}}' \
+            > out/updates.json
+          cat out/updates.json
+
+      - name: Publish the release
+        env:
+          VERSION: ${{ steps.plan.outputs.version }}
+          RELEASE: ${{ steps.plan.outputs.release }}
+          FILE: ${{ steps.plan.outputs.file }}
+        run: |
+          set -euo pipefail
+          notes="Thunderbird add-on ${VERSION} for ${THUNDERBIRD_BASE_URL}, built from ${MEET_REPOSITORY}@${MEET_REF}."
+          if [ "${CHANNEL}" = production ]; then
+            gh release create "${RELEASE}" "out/${FILE}" out/updates.json \
+              --repo "${GITHUB_REPOSITORY}" --title "${RELEASE}" --notes "${notes}"
+          else
+            # Always the same pre-release, holding the newest build alone.
+            gh release delete "${RELEASE}" --repo "${GITHUB_REPOSITORY}" \
+              --cleanup-tag --yes || true
+            gh release create "${RELEASE}" "out/${FILE}" out/updates.json \
+              --repo "${GITHUB_REPOSITORY}" --prerelease \
+              --title "Unreleased (${VERSION})" --notes "${notes}"
+          fi
