@@ -31,8 +31,10 @@ installed side by side.
 
 In `suitenumerique/meet`, set the variable
 `THUNDERBIRD_ADDON_BUILD_REPOSITORY` to the name of this repository and the
-secret `THUNDERBIRD_ADDON_BUILD_TOKEN` to a token that can only send
-`repository_dispatch` events here.
+secret `THUNDERBIRD_ADDON_BUILD_TOKEN` to a fine-grained token limited to this
+repository, with the permission "Actions: write" and no other. Meet starts the
+workflow with it, as a manual run would: such a token cannot change the code
+here or publish a release directly.
 
 A build can also be started by hand, from **Actions → Build the Thunderbird
 add-on → Run workflow**: with a release of Meet for production, with nothing

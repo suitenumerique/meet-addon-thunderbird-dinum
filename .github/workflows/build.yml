@@ -1,18 +1,14 @@
 name: Build the Thunderbird add-on
 
 # Builds the Thunderbird add-on of suitenumerique/meet with our settings and
-# publishes the .xpi as a release of this repository. suitenumerique/meet asks
-# for it, see its meet-thunderbird-addon-builds.yml workflow:
+# publishes the .xpi as a release of this repository. suitenumerique/meet
+# starts it, see its meet-thunderbird-addon-builds.yml workflow:
 #
 # - when the add-on changes on its main, main is built for staging and
 #   replaces the "unreleased" pre-release;
 # - when it is released, that release is built for production and published
 #   under the same name.
 on:
-  repository_dispatch:
-    types:
-      - meet-main
-      - meet-release
   workflow_dispatch:
     inputs:
       tag:
@@ -22,19 +18,19 @@ permissions: {}
 
 # A newer build of main replaces the one still running.
 concurrency:
-  group: build-${{ github.event.client_payload.tag || inputs.tag || 'main' }}
+  group: build-${{ inputs.tag || 'main' }}
   cancel-in-progress: true
 
 env:
   # The release of Meet to build. Empty: its main.
-  TAG: ${{ github.event.client_payload.tag || inputs.tag }}
+  TAG: ${{ inputs.tag }}
 
 jobs:
   build:
     name: Build
     runs-on: ubuntu-latest
     # The settings of a deployment are the variables of its environment.
-    environment: ${{ (github.event.client_payload.tag || inputs.tag) && 'production' || 'staging' }}
+    environment: ${{ inputs.tag && 'production' || 'staging' }}
     permissions:
       contents: read
     steps:
